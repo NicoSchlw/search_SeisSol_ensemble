@@ -4,12 +4,13 @@ import os
 from pathlib import Path
 import argparse
 from scipy import interpolate
-from scipy.signal import correlate
+from scipy.signal import correlate, correlation_lags
 import numpy as np
 import fnmatch
 from pyproj import Transformer
 from obspy import read
 from obspy import read_inventory
+from obspy import Trace
 from obspy import UTCDateTime
 
 parser = argparse.ArgumentParser(
@@ -31,9 +32,30 @@ parser.add_argument(
     help="name of the folder in which the scenarios are stored",
 )
 
+parser.add_argument(
+    "-f",
+    "--freq-range",
+    nargs=2,
+    type=float,
+    default=[0.005, 1.0],
+    metavar=("FREQMIN", "FREQMAX"),
+    help="Bandpass filter range in Hz: freqmin freqmax (default: 0.005 1.0)",
+)
+
+parser.add_argument(
+    "-m",
+    "--misfit",
+    choices=["vr", "rms"],
+    default="vr",
+    help="Misfit metric: 'vr' for variance reduction in %% (default) or 'rms' for RMS misfit",
+)
+
 parser.add_argument("-v", "--verbose", action="store_true", help="Print detailed infos")
 
 args = parser.parse_args()
+freqmin, freqmax = args.freq_range
+if freqmin <= 0 or freqmin >= freqmax:
+    parser.error("--freq-range requires 0 < FREQMIN < FREQMAX")
 
 
 def extractCoordStation(obsdir):
@@ -69,7 +91,7 @@ def readSeisSolReceiver(file):
     return ([xsyn, ysyn, zsyn], synth)
 
 
-def readObservation(obsdir,station):
+def readObservation(obsdir, station, freqmin, freqmax):
     """READ mseed file"""
     # Look for mseed file for the given station in directory obsdir
     file_obs = []
@@ -95,9 +117,21 @@ def readObservation(obsdir,station):
                 break  # Stop searching once we find a valid channel group
         # Apply bandpass filtering       
         obs_trace.filter(
-               "bandpass", freqmin=0.005, freqmax=1.0, corners=2, zerophase=True
+               "bandpass", freqmin=freqmin, freqmax=freqmax, corners=2, zerophase=True
                ) 
     return obs_trace
+
+def filterSeisSolReceiver(synth, freqmin, freqmax):
+    """Apply the same bandpass filter to SeisSol synthetics as to observations."""
+    dt = float(np.mean(np.diff(synth[:, 0])))
+    filtered_synth = synth.copy()
+    for comp in range(3):
+        tr = Trace(data=synth[:, 1 + comp].copy(), header={"delta": dt})
+        tr.filter(
+            "bandpass", freqmin=freqmin, freqmax=freqmax, corners=2, zerophase=True
+        )
+        filtered_synth[:, 1 + comp] = tr.data
+    return filtered_synth
 
 
 def matchStation2Receiver(receiver_coords,station_coords):
@@ -112,34 +146,82 @@ def matchStation2Receiver(receiver_coords,station_coords):
     return sta2comp
 
 
-def computeMisfit(obs_trace,synth,eq_time): 
-    misfit_comp=0
-    component=['E','N','Z']    
-    for comp  in range(3):
-        time_obs = obs_trace.select(component=component[comp])[0].times(reftime=eq_time)
-        data_obs = obs_trace.select(component=component[comp])[0].data   
-        time_synth = synth[:,0]
-        data_synth = synth[:,1 + comp]
-        
-        min_duration = min(time_obs[-1],time_synth[-1])
-        data_synth = data_synth[np.where(time_synth<=min_duration)]
-        time_synth = time_synth[np.where(time_synth<=min_duration)]        
-        f = interpolate.interp1d(time_obs,data_obs)
-        data_obs_interp = f(time_synth)
-        
-        #data_obs_shift = correlate_and_shift_waveforms(data_obs, data_synth)
-        misfit_comp +=  calculate_rms_misfit(data_obs_interp, data_synth)
+def computeMisfit(obs_trace, synth, eq_time, metric="vr", max_shift=5.0):
+    component = ["E", "N", "Z"]
+    times_obs = []
+    data_obs_list = []
+    for comp in component:
+        tr = obs_trace.select(component=comp)[0]
+        times_obs.append(tr.times(reftime=eq_time))
+        data_obs_list.append(tr.data)
+
+    time_synth = synth[:, 0]
+    t_min = max(time_synth[0], *(t_obs[0] for t_obs in times_obs))
+    t_max = min(time_synth[-1], *(t_obs[-1] for t_obs in times_obs))
+    valid_t = (time_synth >= t_min) & (time_synth <= t_max)
+
+    time_synth_win = time_synth[valid_t]
+    data_synth_list = [synth[valid_t, 1 + i] for i in range(3)]
+
+    obs_shifted_list, synth_aligned_list = correlate_and_shift_waveforms(
+        times_obs, data_obs_list, time_synth_win, data_synth_list, max_shift=max_shift
+    )
+
+    if metric == "vr":
+        return calculate_variance_reduction(obs_shifted_list, synth_aligned_list)
+
+    misfit_comp = 0
+    for obs_s, syn_s in zip(obs_shifted_list, synth_aligned_list):
+        misfit_comp += calculate_rms_misfit(obs_s, syn_s)
     return misfit_comp
-     
-   
-def correlate_and_shift_waveforms(obs_trace, syn_trace):
-    # assumes that observed wavefroms are longer than the synthetics
-    start_ind = np.argmax(correlate(obs_trace, syn_trace, mode="valid"))
-    return obs_trace[start_ind : start_ind + syn_trace.shape[0]]
+
+
+def correlate_and_shift_waveforms(
+    times_obs, data_obs_list, time_synth, data_synth_list, max_shift=5.0
+):
+    """Find one common time shift across all components and shift observations in physical time."""
+    dt = float(np.mean(np.diff(time_synth)))
+    interp_funcs = [
+        interpolate.interp1d(t_obs, d_obs, bounds_error=False, fill_value=0.0)
+        for t_obs, d_obs in zip(times_obs, data_obs_list)
+    ]
+    obs_interp_list = [f(time_synth) for f in interp_funcs]
+
+    lags = correlation_lags(len(time_synth), len(time_synth), mode="full")
+    total_corr = np.zeros(len(lags))
+    for obs_c, syn_c in zip(obs_interp_list, data_synth_list):
+        total_corr += correlate(obs_c, syn_c, mode="full")
+
+    if max_shift is not None:
+        max_lag = int(round(max_shift / dt))
+        valid = np.abs(lags) <= max_lag
+        total_corr = total_corr[valid]
+        lags = lags[valid]
+
+    time_shift = lags[np.argmax(total_corr)] * dt
+    mask = np.ones(len(time_synth), dtype=bool)
+    for t_obs in times_obs:
+        mask &= (time_synth + time_shift >= t_obs[0]) & (
+            time_synth + time_shift <= t_obs[-1]
+        )
+
+    if not np.any(mask):
+        return obs_interp_list, data_synth_list
+
+    obs_shifted_list = [f(time_synth[mask] + time_shift) for f in interp_funcs]
+    synth_aligned_list = [d_syn[mask] for d_syn in data_synth_list]
+    return obs_shifted_list, synth_aligned_list
 
 
 def calculate_rms_misfit(obs_trace, syn_trace):
     return np.sqrt(np.sum((obs_trace - syn_trace) ** 2) / syn_trace.shape[0])
+
+def calculate_variance_reduction(obs_list, syn_list):
+    num = sum(np.sum((obs - syn) ** 2) for obs, syn in zip(obs_list, syn_list))
+    den = sum(np.sum(obs ** 2) for obs in obs_list)
+    if den == 0:
+        return -np.inf
+    return (1.0 - num / den) * 100.0
 
 
 def saveMisfit(output_file,directory,dic,header):    
@@ -197,27 +279,52 @@ for i in range(len(model_dir_names)):
         else:
             if args.verbose:
                 print(f"Found matching station for receiver {j}: {sta2comp}")
+
+        # Apply the same bandpass filter to SeisSol synthetics as to observations
+        synth = filterSeisSolReceiver(synth, freqmin, freqmax)
             
         # Load waveforms of the corresponding station
-        obs_trace = readObservation(args.obsdir, sta2comp)
+        obs_trace = readObservation(args.obsdir, sta2comp, freqmin, freqmax)
         if type(obs_trace) == int:
             continue
 
-        # Compute station misfit
-        station_misfits[sta2comp] = computeMisfit(obs_trace, synth, eq_time)
-        
+        # Compute station misfit / variance reduction
+        station_misfits[sta2comp] = computeMisfit(
+            obs_trace, synth, eq_time, metric=args.misfit
+        )
+
     print(f"Misfit computed for {len(station_misfits)} receivers over a total of {len(files)}\n")
-    
-    # Save text file with misfit values per station 
-    saveMisfit(f"scenario_{model_dir_names[i]}_station_misfit.txt", "Scenario_Misfit", station_misfits, "station misfit")
-    model_misfits[model_dir_names[i]] =  sum(station_misfits.values())  
 
-# Save text file with misfit values per scenario 
-saveMisfit("scenario_misfit.txt", "Scenario_Misfit", model_misfits, "scenario misfit")
+    metric_header = "variance_reduction_pct" if args.misfit == "vr" else "misfit"
+    # Save text file with misfit values per station
+    saveMisfit(
+        f"scenario_{model_dir_names[i]}_station_misfit.txt",
+        "Scenario_Misfit",
+        station_misfits,
+        f"station {metric_header}",
+    )
+    if args.misfit == "vr":
+        model_misfits[model_dir_names[i]] = float(np.mean(list(station_misfits.values())))
+    else:
+        model_misfits[model_dir_names[i]] = sum(station_misfits.values())
 
-# Find scenario yielding the lowest misfit
-best_model = min(model_misfits, key=model_misfits.get)
-print(
-    f"\nScenario {best_model} yields the smallest misfit ({model_misfits[best_model]:.5f}).\n"
-)
+# Save text file with misfit values per scenario
+saveMisfit("scenario_misfit.txt", "Scenario_Misfit", model_misfits, f"scenario {metric_header}")
+
+# Find best-fitting scenario
+if args.misfit == "vr":
+    best_model = max(model_misfits, key=model_misfits.get)
+    if model_misfits[best_model] < 10.0:
+        print(
+            f"\nWarning: No model fits the data well (largest mean variance reduction is {model_misfits[best_model]:.2f}% for scenario {best_model}, below 10%).\n"
+        )
+    else:
+        print(
+            f"\nScenario {best_model} yields the largest variance reduction ({model_misfits[best_model]:.2f}%).\n"
+        )
+else:
+    best_model = min(model_misfits, key=model_misfits.get)
+    print(
+        f"\nScenario {best_model} yields the smallest misfit ({model_misfits[best_model]:.5f}).\n"
+    )
 print("Done.")
