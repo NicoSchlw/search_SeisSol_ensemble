@@ -12,6 +12,8 @@ from obspy import read
 from obspy import read_inventory
 from obspy import Trace
 from obspy import UTCDateTime
+from obspy.signal.filter import bandpass
+from functools import lru_cache
 
 parser = argparse.ArgumentParser(
     description="Search the best-fit scenario of the catalog"
@@ -91,6 +93,7 @@ def readSeisSolReceiver(file):
     return ([xsyn, ysyn, zsyn], synth)
 
 
+@lru_cache(maxsize=None) # read and filter each station only once not per scenario
 def readObservation(obsdir, station, freqmin, freqmax):
     """READ mseed file"""
     # Look for mseed file for the given station in directory obsdir
@@ -125,12 +128,11 @@ def filterSeisSolReceiver(synth, freqmin, freqmax):
     """Apply the same bandpass filter to SeisSol synthetics as to observations."""
     dt = float(np.mean(np.diff(synth[:, 0])))
     filtered_synth = synth.copy()
+    # filter the numpy arrays directly, avoiding the Trace.filter overhead
     for comp in range(3):
-        tr = Trace(data=synth[:, 1 + comp].copy(), header={"delta": dt})
-        tr.filter(
-            "bandpass", freqmin=freqmin, freqmax=freqmax, corners=2, zerophase=True
+        filtered_synth[:, 1 + comp] = bandpass(
+            synth[:, 1 + comp], freqmin, freqmax, df=1.0 / dt, corners=2, zerophase=True
         )
-        filtered_synth[:, 1 + comp] = tr.data
     return filtered_synth
 
 
